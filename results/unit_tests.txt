@@ -1,0 +1,14 @@
+test_tc01_nist_aes256_and_gcm_vectors (test_lab10.TestLab10LKHAndABAC.test_tc01_nist_aes256_and_gcm_vectors) ... ok
+test_tc02_gcm_tamper_and_aad_rejection (test_lab10.TestLab10LKHAndABAC.test_tc02_gcm_tamper_and_aad_rejection) ... ok
+test_tc03_lkh_binary_tree_key_holdings (test_lab10.TestLab10LKHAndABAC.test_tc03_lkh_binary_tree_key_holdings) ... ok
+test_tc04_forward_secrecy_on_join (test_lab10.TestLab10LKHAndABAC.test_tc04_forward_secrecy_on_join) ... ok
+test_tc05_backward_secrecy_on_leave (test_lab10.TestLab10LKHAndABAC.test_tc05_backward_secrecy_on_leave) ... ok
+test_tc06_all_eight_clients_receive_and_rekey (test_lab10.TestLab10LKHAndABAC.test_tc06_all_eight_clients_receive_and_rekey) ... ok
+test_tc07_abac_policy_engine_boundaries (test_lab10.TestLab10LKHAndABAC.test_tc07_abac_policy_engine_boundaries) ... ok
+test_tc08_revoked_member_cannot_decrypt_rekey_blocks (test_lab10.TestLab10LKHAndABAC.test_tc08_revoked_member_cannot_decrypt_rekey_blocks) ... ok
+test_tc09_lkh_complexity_math_n1024 (test_lab10.TestLab10LKHAndABAC.test_tc09_lkh_complexity_math_n1024) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 8.429s
+
+OK

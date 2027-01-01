@@ -1,35 +1,35 @@
-[KEY_SERVER] LKH Binary Tree Initialized (N=8 Members, Height h=3, K_0 fp=690a3849e2).
+[KEY_SERVER] LKH Binary Tree Initialized (N=8 Members, Height h=3, K_0 fp=ebdc0b064e).
 ==========================================================================
 LAB 10: SECURE GROUP MULTICAST (LKH + AES-256-GCM) & ABAC POLICY
 ==========================================================================
 
 --- SCENARIO 1: Pre-Join Multicast & CLIENT_3 Join (Forward Secrecy) ---
 [ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=10:00) -> Multicast Dispatched.
-[KEY_SERVER] Multicast #1: AES-256-GCM Payload Encrypted under Root Key K_0 (v1, fp=690a3849e2) | nonce=wSdV5Ug/U6..
+[KEY_SERVER] Multicast #1: AES-256-GCM Payload Encrypted under Root Key K_0 (v1, fp=ebdc0b064e) | nonce=zvXj5p1n6G..
 [VERIFY] Pre-join msg delivered to 7 members: ['CLIENT_0', 'CLIENT_1', 'CLIENT_2', 'CLIENT_4', 'CLIENT_5', 'CLIENT_6', 'CLIENT_7']
 [CLIENT_3] Joining Group (slot 3)... LKH Rekey Sent: 3 Encrypted Blocks (h=3).
-[CLIENT_1] Received Rekey (JOIN) -> Updated ['K_1', 'K_0'] to Root K_0 fp=2418aad1be
-[CLIENT_7] Received Rekey (JOIN) -> Updated ['K_0'] to Root K_0 fp=2418aad1be
+[CLIENT_1] Received Rekey (JOIN) -> Updated ['K_1', 'K_0'] to Root K_0 fp=396375a3c6
+[CLIENT_7] Received Rekey (JOIN) -> Updated ['K_0'] to Root K_0 fp=396375a3c6
 [VERIFY] CLIENT_3 holds 4 keys (h+1=4) | Updated nodes: ['K_4', 'K_1', 'K_0']
 [CHECK] Forward Secrecy -> CLIENT_3 decrypt pre-join msg: ok=False (GCM_TAG_MISMATCH)
 
 --- SCENARIO 2: ABAC Policy Engine (Role, Action, Time) ---
 [ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=10:30) -> Multicast Dispatched.
-[KEY_SERVER] Multicast #2: AES-256-GCM Payload Encrypted under Root Key K_0 (v2, fp=2418aad1be) | nonce=wXW1bd/+/x..
+[KEY_SERVER] Multicast #2: AES-256-GCM Payload Encrypted under Root Key K_0 (v2, fp=396375a3c6) | nonce=iBK6GmhuA5..
 [VERIFY] Allowed multicast delivered to 8/8 members (incl. CLIENT_3).
-[ABAC_ENGINE] Policy Evaluation DENIED (CLIENT_2, role=Subscriber, time=10:30) -> role='Subscriber' != 'Publisher'
+[ABAC_ENGINE] DENIED (CLIENT_2, MULTICAST, role=Subscriber, time=10:30) -> role='Subscriber' != 'Publisher'
 [VERIFY] Wrong role result: {'ok': False, 'error': "ABAC_DENIED:role='Subscriber' != 'Publisher'"}
-[ABAC_ENGINE] Policy Evaluation DENIED (CLIENT_0, role=Publisher, time=21:15) -> time=21:15 outside [08:00, 18:00]
+[ABAC_ENGINE] DENIED (CLIENT_0, MULTICAST, role=Publisher, time=21:15) -> time=21:15 outside [08:00, 18:00]
 [VERIFY] After-hours result: {'ok': False, 'error': 'ABAC_DENIED:time=21:15 outside [08:00, 18:00]'}
 
 --- SCENARIO 3: CLIENT_7 Leave (Backward Secrecy Rekey) ---
 [CLIENT_7] Leaving Group... Executing Backward Secrecy Rekey.
-[KEY_SERVER] Generated 5 Active Rekey Blocks (bound d*h = 2*3 = 6). Revoked CLIENT_7 | New K_0 fp=19a76db8ff.
-[CLIENT_1] Received Rekey (LEAVE) -> Updated ['K_0'] to Root K_0 fp=19a76db8ff
-[CLIENT_3] Received Rekey (LEAVE) -> Updated ['K_0'] to Root K_0 fp=19a76db8ff
-[VERIFY] Revoked path nodes: ['K_6', 'K_2', 'K_0'] | New K_0 fp=19a76db8ff
+[KEY_SERVER] Generated 5 Active Rekey Blocks (bound d*h = 2*3 = 6). Revoked CLIENT_7 | New K_0 fp=ba910c9e9e.
+[CLIENT_1] Received Rekey (LEAVE) -> Updated ['K_0'] to Root K_0 fp=ba910c9e9e
+[CLIENT_3] Received Rekey (LEAVE) -> Updated ['K_0'] to Root K_0 fp=ba910c9e9e
+[VERIFY] Revoked path nodes: ['K_6', 'K_2', 'K_0'] | New K_0 fp=ba910c9e9e
 [ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=14:05) -> Multicast Dispatched.
-[KEY_SERVER] Multicast #3: AES-256-GCM Payload Encrypted under Root Key K_0 (v3, fp=19a76db8ff) | nonce=5H3OWuwW7k..
+[KEY_SERVER] Multicast #3: AES-256-GCM Payload Encrypted under Root Key K_0 (v3, fp=ba910c9e9e) | nonce=f2gknU81Ly..
 [VERIFY] Post-leave msg delivered to 7/7 surviving members.
 [CHECK] Backward Secrecy -> Revoked CLIENT_7 decrypt new msg: ok=False (GCM_TAG_MISMATCH)
 
@@ -41,3 +41,24 @@ LAB 10: SECURE GROUP MULTICAST (LKH + AES-256-GCM) & ABAC POLICY
         64 |         6 |         7 |         63 |         12 |     80.95%
        256 |         8 |         9 |        255 |         16 |     93.73%
       1024 |        10 |        11 |      1,023 |         20 |     98.04%
+
+--- SCENARIO 5: ABAC at the opening and closing minute ---
+[ABAC_ENGINE] DENIED (CLIENT_0, MULTICAST, role=Publisher, time=07:59) -> time=07:59 outside [08:00, 18:00]
+[CHECK] Server clock=07:59 | allowed=False | receipts=0
+[ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=08:00) -> Multicast Dispatched.
+[KEY_SERVER] Multicast #4: AES-256-GCM Payload Encrypted under Root Key K_0 (v3, fp=ba910c9e9e) | nonce=Vv5zEamryo..
+[CHECK] Server clock=08:00 | allowed=True | receipts=7
+[ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=18:00) -> Multicast Dispatched.
+[KEY_SERVER] Multicast #5: AES-256-GCM Payload Encrypted under Root Key K_0 (v3, fp=ba910c9e9e) | nonce=b9l46m4Ezo..
+[CHECK] Server clock=18:00 | allowed=True | receipts=7
+[ABAC_ENGINE] DENIED (CLIENT_0, MULTICAST, role=Publisher, time=18:01) -> time=18:01 outside [08:00, 18:00]
+[CHECK] Server clock=18:01 | allowed=False | receipts=0
+
+--- SCENARIO 6: Rejoin a vacant slot and receive a Unicode message ---
+[CLIENT_7] Joining Group (slot 7)... LKH Rekey Sent: 3 Encrypted Blocks (h=3).
+[CLIENT_1] Received Rekey (JOIN) -> Updated ['K_0'] to Root K_0 fp=77385c058d
+[CLIENT_3] Received Rekey (JOIN) -> Updated ['K_0'] to Root K_0 fp=77385c058d
+[ABAC_ENGINE] Policy Evaluation PASSED (CLIENT_0, role=Publisher, time=12:00) -> Multicast Dispatched.
+[KEY_SERVER] Multicast #6: AES-256-GCM Payload Encrypted under Root Key K_0 (v4, fp=77385c058d) | nonce=GqSf0nS2GV..
+[CHECK] Root v3 -> v4 | rekey blocks=3
+[CHECK] UTF-8 text matches on 8/8 clients after rejoin.

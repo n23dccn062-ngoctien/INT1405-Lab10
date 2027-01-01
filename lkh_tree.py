@@ -37,6 +37,7 @@ class LKHKeyTree:
             f"K_{i}": secrets.token_bytes(32) for i in range(self.total_nodes)
         }
         self._node_versions: dict[str, int] = {f"K_{i}": 1 for i in range(self.total_nodes)}
+        self._active_counts = [0] * self.total_nodes
         self._member_to_leaf: dict[str, int] = {}
         self._leaf_to_member: dict[int, str] = {}
 
@@ -64,6 +65,13 @@ class LKHKeyTree:
     def active_members(self) -> list[str]:
         return sorted(self._member_to_leaf.keys())
 
+    def is_member(self, member_id: str) -> bool:
+        return member_id in self._member_to_leaf
+
+    def _record_membership(self, leaf: int, change: int) -> None:
+        for idx in self.path_indices(leaf):
+            self._active_counts[idx] += change
+
     def path_indices(self, leaf_idx: int) -> list[int]:
         """Trả về đường dẫn chỉ số từ lá lên tới gốc [leaf, ..., 0]."""
         path = [leaf_idx]
@@ -80,21 +88,18 @@ class LKHKeyTree:
 
     def assign_member_initial(self, member_id: str, leaf_slot: int) -> dict[str, bytes]:
         """Gán thành viên lúc khởi tạo cụm (chưa phát sinh rekey)."""
-        leaf_idx = self.leaf_offset + leaf_slot
-        if leaf_slot < 0 or leaf_slot >= self.capacity:
+        if self.is_member(member_id):
+            raise ValueError(f"Thành viên đã có trong nhóm: {member_id}")
+        if type(leaf_slot) is not int or not 0 <= leaf_slot < self.capacity:
             raise ValueError(f"Slot lá không hợp lệ: {leaf_slot}")
+        leaf_idx = self.leaf_offset + leaf_slot
         if leaf_idx in self._leaf_to_member:
             raise ValueError(f"Slot lá {leaf_slot} đã có thành viên")
         self._member_to_leaf[member_id] = leaf_idx
         self._leaf_to_member[leaf_idx] = member_id
+        self._record_membership(leaf_idx, 1)
         self._node_keys[self._node_name(leaf_idx)] = secrets.token_bytes(32)
         return self.path_keys_for_member(member_id)
-
-    def _subtree_has_active(self, idx: int) -> bool:
-        if idx >= self.leaf_offset:
-            return idx in self._leaf_to_member
-        left, right = self._children(idx)
-        return self._subtree_has_active(left) or self._subtree_has_active(right)
 
     def join_member(self, member_id: str, leaf_slot: int | None = None) -> dict[str, Any]:
         """Thêm thành viên mới và thực hiện rekey bảo toàn Forward Secrecy.
@@ -105,10 +110,17 @@ class LKHKeyTree:
         if member_id in self._member_to_leaf:
             raise ValueError(f"Thành viên {member_id} đã ở trong nhóm")
         if leaf_slot is None:
-            free = [s for s in range(self.capacity) if (self.leaf_offset + s) not in self._leaf_to_member]
-            if not free:
+            if self._active_counts[0] == self.capacity:
                 raise ValueError("Cây LKH đã đầy")
-            leaf_slot = free[0]
+            # Đi xuống nhánh trái còn chỗ để tìm slot trống đầu tiên trong h bước.
+            idx, width = 0, self.capacity
+            while width > 1:
+                left, right = self._children(idx)
+                width //= 2
+                idx = left if self._active_counts[left] < width else right
+            leaf_slot = idx - self.leaf_offset
+        if type(leaf_slot) is not int or not 0 <= leaf_slot < self.capacity:
+            raise ValueError(f"Slot lá không hợp lệ: {leaf_slot}")
         leaf_idx = self.leaf_offset + leaf_slot
         if leaf_idx in self._leaf_to_member:
             raise ValueError(f"Slot lá {leaf_slot} đã được sử dụng")
@@ -120,6 +132,7 @@ class LKHKeyTree:
         self._node_versions[leaf_name] = self._node_versions.get(leaf_name, 0) + 1
         self._member_to_leaf[member_id] = leaf_idx
         self._leaf_to_member[leaf_idx] = member_id
+        self._record_membership(leaf_idx, 1)
 
         # Các nút tổ tiên từ nút cha trực tiếp lên K_0 (gồm đúng h = log2(N) nút)
         ancestor_indices = self.path_indices(leaf_idx)[1:]
@@ -179,6 +192,7 @@ class LKHKeyTree:
 
         leaf_idx = self._member_to_leaf.pop(member_id)
         del self._leaf_to_member[leaf_idx]
+        self._record_membership(leaf_idx, -1)
         leaf_slot = leaf_idx - self.leaf_offset
         # Thu hồi hoàn toàn khóa lá cũ
         revoked_leaf = self._node_name(leaf_idx)
@@ -198,7 +212,7 @@ class LKHKeyTree:
             updated_nodes.append(node_name)
 
             for child_idx in self._children(idx):
-                if not self._subtree_has_active(child_idx):
+                if self._active_counts[child_idx] == 0:
                     continue
                 child_name = self._node_name(child_idx)
                 child_key = self._node_keys[child_name]

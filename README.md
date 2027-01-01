@@ -49,6 +49,8 @@ Bài tập giữa kỳ này xây dựng hệ thống truyền thông nhóm bảo
 | AES-256-GCM (SP 800-38D) | Mã hóa AEAD với nonce 96-bit, bộ đếm GCTR và thẻ GHASH 128-bit kiểm tra qua `hmac.compare_digest`. |
 | ABAC (Fail-Safe Defaults) | Kiểm tra thuộc tính chủ thể, hành động và thời gian trước khi cấp phép phát multicast; mặc định từ chối. |
 
+Trong bảng trên, cột khái niệm giữ cách ghi Join/Leave của rubric. Để đọc trace, xét thời điểm gửi tin: **người mới vào không đọc được tin trước khi vào. Người đã rời không đọc được tin gửi sau khi rời**. RFC 4046 gọi hai thuộc tính này lần lượt là *backward access control* và *forward access control*. [RFC 4046, mục 5.6](https://www.rfc-editor.org/rfc/rfc4046.html#section-5.6)
+
 ## 4. Thiết kế kiến trúc hệ thống
 
 ### Sơ đồ cây khóa nhị phân LKH (`N = 8, h = 3`) khi `CLIENT_7` rời nhóm
@@ -79,12 +81,13 @@ sequenceDiagram
     participant S as LKHKeyServer + ABAC
     participant G as Active Clients (TCP)
     participant R as Revoked (CLIENT_7)
-    P->>S: MULTICAST (Role, Action, Time, Payload)
+    P->>S: Yêu cầu đã mã hóa (Multicast, Payload)
+    S->>S: Xác thực client, tra vai trò và giờ controller
     S->>S: ABACPolicyEngine.evaluate() -> ALLOW/DENY
     S->>S: Encrypt with AES-256-GCM (K_0, Nonce, AAD)
     S->>G: Push MULTICAST packet
     G-->>S: Decrypted OK (GCM Tag verified)
-    R--xS: Old K_0 -> GCM_TAG_MISMATCH
+    Note over R: Kiểm tra bản tin mới với khóa cũ trả GCM_TAG_MISMATCH
 ```
 
 | Thành phần | Mã nguồn | Trách nhiệm |
@@ -93,7 +96,7 @@ sequenceDiagram
 | Cây khóa LKH | `lkh_tree.py` (`LKHKeyTree`) | Quản lý mảng heap `K_0..K_14`, sinh khối rekey `JOIN` (`h = 3`) và `LEAVE` (từ dưới lên, biên `d * h = 6`). |
 | Bộ chính sách ABAC | `abac_engine.py` (`ABACPolicyEngine`, `PolicyRule`) | Kiểm tra `Role`, `Action`, `Time` (`08:00..18:00`), mặc định `DEFAULT_DENY`. |
 | Máy chủ & Client TCP | `key_server.py`, `rpc_transport.py` | Khởi chạy `LKHKeyServer` và 8 nút `GroupClientNode` giao tiếp TCP khung 4 byte + JSON. |
-| Demo & Kiểm thử | `demo.py`, `test_lab10.py` | Tái hiện Forward/Backward Secrecy, ABAC, bảng chi phí tới `N = 1024` và 9 unit test. |
+| Demo & Kiểm thử | `demo.py`, `test_lab10.py` | Tái hiện Forward/Backward Secrecy, ABAC, bảng chi phí tới `N = 1024` và 13 kiểm thử. |
 
 ## 5. Thiết kế giao thức Rekey, AES-256-GCM và ABAC
 
@@ -101,13 +104,19 @@ sequenceDiagram
 - **LEAVE (Backward Secrecy):** Khi `CLIENT_7` rời slot 7, máy chủ thu hồi khóa lá `K_14`, thay mới `K_6, K_2, K_0` theo thứ tự từ dưới lên và mã hóa mỗi khóa mới bằng khóa của các nút con **còn hoạt động** (`5` khối mã hóa thực tế; theo công thức biên trên slide 34 là `d * h = 2 * 3 = 6` khối vì không gửi cho lá vừa rời).
 - **ABAC Policy:** `ALLOW IF Client.Role == 'Publisher' AND Action == 'Multicast' AND 08:00 <= Time <= 18:00`. Mọi yêu cầu không khớp quy tắc đều bị từ chối (`DEFAULT_DENY`).
 
+Controller đăng ký trước ID, vai trò, địa chỉ TCP và khóa quản lý riêng của từng client trong bước khởi tạo cục bộ. Yêu cầu gửi tới controller và gói cấp tập khóa lá–gốc cho client dùng AES-GCM với khóa quản lý của client. Khóa này tách biệt với bốn khóa LKH. Controller tra vai trò đã đăng ký, kiểm tra tư cách thành viên và lấy giờ theo phút tại máy chủ. Demo truyền một đồng hồ mô phỏng vào controller để có thể lặp lại cùng lịch thử ở bất kỳ thời điểm nào.
+
+Mỗi lần đổi thành viên, controller hoàn tất gửi cập nhật trước khi xử lý bản tin tiếp theo. Kết quả JOIN/LEAVE có trường `unconfirmed` liệt kê client chưa xác nhận cập nhật gốc. Trường `ok` cho biết thay đổi thành viên đã được ghi vào cây. Kết quả MULTICAST có `delivered_to` liệt kê những client đã xác nhận giải mã.
+
+Cây duy trì số lá đang hoạt động dưới mỗi nút. Khi JOIN tự chọn slot, controller đi xuống tối đa `h` tầng. Khi LEAVE, nó kiểm tra trực tiếp số lá còn hoạt động ở mỗi nhánh con. Chi phí `O(log N)` trong rubric là số khối khóa cần tạo. Demo chuyển cùng danh sách khối qua từng kết nối TCP, nên số lượt chuyển tới các client vẫn tăng theo số thành viên.
+
 Phân tích đầy đủ đường cong chi phí `O(log N)` vs `O(N)`, danh mục kiểm chứng và so sánh với OFT / Iolus / TGDH nằm trong **[Design_Report_Lab10.pdf](Design_Report_Lab10.pdf)**.
 
 ## 6. Công nghệ sử dụng
 
 - **Python 3.10+ (thư viện chuẩn):** `socket`, `socketserver`, `threading`, `secrets`, `hmac`, `hashlib`, `base64`, `json`, `struct`, `math`, `unittest`.
 - **Mật mã học:** AES-256-GCM thuần Python (đã kiểm chứng vector chuẩn NIST FIPS-197 C.3 và SP 800-38D Test Cases 13 & 14).
-- **GitHub Actions:** Kiểm thử tự động trên macOS qua `.github/workflows/macos.yml`.
+- **GitHub Actions:** Kiểm thử bằng Python 3.11 trên Ubuntu qua `.github/workflows/macos.yml`.
 
 ## 7. Cấu trúc thư mục
 
@@ -118,13 +127,13 @@ INT1405-Lab10/
 ├── abac_engine.py                # ABAC Policy Engine (Role, Action, Time, DEFAULT_DENY)
 ├── lkh_tree.py                   # Cây khóa nhị phân LKH (Join/Leave O(log N))
 ├── key_server.py                 # LKHKeyServer và GroupClientNode (TCP socket)
-├── demo.py                       # 4 kịch bản demo trên 8 nút + thống kê N=8..1024
-├── test_lab10.py                 # 9 kiểm thử (NIST vectors, Forward/Backward, ABAC)
+├── demo.py                       # 6 kịch bản demo trên 8 nút + thống kê N=8..1024
+├── test_lab10.py                 # 13 kiểm thử (NIST vectors, Forward/Backward, ABAC)
 ├── results/
 │   ├── demo_trace.txt            # Log thực thi đầy đủ của demo.py
-│   ├── unit_tests.txt            # Log chạy 9 kiểm thử tự động
+│   ├── unit_tests.txt            # Log chạy 13 kiểm thử tự động
 │   └── lkh_scaling.json          # Số liệu so sánh LKH với Flat Group Key
-├── screenshots/                  # 4 ảnh chụp màn hình terminal nền đen chữ trắng
+├── screenshots/                  # 6 ảnh chụp màn hình terminal nền đen chữ trắng
 ├── Design_Report_Lab10.pdf       # Báo cáo thiết kế kiến trúc 2 trang (A4, trắng đen)
 ├── Cau_hoi_lecture10.pdf         # Bài làm câu hỏi cuối Lecture 10
 ├── .github/workflows/macos.yml
@@ -145,7 +154,7 @@ cd INT1405-Lab10
 | Mục đích | Windows | macOS và Linux |
 |---|---|---|
 | Chạy mô phỏng 8 nút multicast & ABAC | `py demo.py` | `python3 demo.py` |
-| Chạy 9 kiểm thử bảo mật tự động | `py -m unittest -v` | `python3 -m unittest -v` |
+| Chạy 13 kiểm thử bảo mật tự động | `py -m unittest -v` | `python3 -m unittest -v` |
 
 Mỗi lần chạy `demo.py` sẽ cập nhật lại [results/demo_trace.txt](results/demo_trace.txt) và [results/lkh_scaling.json](results/lkh_scaling.json).
 
@@ -153,30 +162,46 @@ Mỗi lần chạy `demo.py` sẽ cập nhật lại [results/demo_trace.txt](re
 
 ### Kịch bản 1. Khởi tạo cây LKH (`N = 8, h = 3`) và Forward Secrecy khi `CLIENT_3` gia nhập
 
-Bản tin #1 gửi tới 7 thành viên ban đầu dưới khóa `K_0 fp=690a3849e2`. Khi `CLIENT_3` gia nhập slot 3, máy chủ gửi `3` khối rekey mã hóa (`K_4, K_1, K_0`) chuyển khóa gốc sang `fp=2418aad1be`. `CLIENT_3` giữ đúng `4` khóa (`h + 1`) và khi thử giải mã lại bản tin #1 trước lúc gia nhập bị từ chối với `GCM_TAG_MISMATCH`.
+Bản tin #1 đến 7 thành viên dưới khóa gốc phiên bản 1. Khi `CLIENT_3` vào slot 3, controller thay ba khóa `K_4, K_1, K_0`. Client mới nhận bốn khóa LKH và đọc được bản tin tiếp theo. Khi dùng khóa mới để mở lại bản tin #1, client nhận `GCM_TAG_MISMATCH`. Dấu vân tay khóa được tạo lại ở mỗi lần chạy. [Nhật ký demo](results/demo_trace.txt)
 
 ![LKH Join và kiểm chứng Forward Secrecy](screenshots/01_lkh_join_forward.png)
 
 ### Kịch bản 2 & 3. Kiểm duyệt ABAC và Backward Secrecy khi `CLIENT_7` rời nhóm
 
 - ABAC cho phép `CLIENT_0 (Publisher, 10:30)` gửi tới đủ `8/8` thành viên, nhưng từ chối `CLIENT_2 (Subscriber, 10:30)` và `CLIENT_0 (Publisher, 21:15)`.
-- Khi `CLIENT_7` rời nhóm, máy chủ thay mới `K_6, K_2, K_0` sang `fp=19a76db8ff` bằng `5` khối rekey thực tế (biên trên `d * h = 6`). Bản tin #3 gửi tới `7/7` thành viên còn lại; `CLIENT_7` dùng khóa cũ thử giải mã bị chặn với `GCM_TAG_MISMATCH`.
+- Khi `CLIENT_7` rời nhóm, máy chủ thay mới `K_6, K_2, K_0` lên phiên bản gốc 3 bằng `5` khối rekey thực tế (biên trên `d * h = 6`). Bản tin #3 gửi tới `7/7` thành viên còn lại; `CLIENT_7` dùng khóa cũ thử giải mã bị chặn với `GCM_TAG_MISMATCH`.
 
 ![Chính sách ABAC và kiểm chứng Backward Secrecy](screenshots/02_abac_and_leave.png)
 
 ### Kịch bản 4. Chi phí thay khóa LKH so với Flat Group Key (`N = 8..1024`)
 
-Tại `N = 1024`, chi phí logic khi một thành viên rời nhóm giảm từ `1.023` thông điệp unicast xuống còn `20` khối khóa mã hóa (`98.04%`), khớp với bài tính trong [Cau_hoi_lecture10.pdf](Cau_hoi_lecture10.pdf).
+Tại `N = 1024`, chi phí logic khi một thành viên rời nhóm giảm từ `1.023` thông điệp unicast xuống mức biên trên `20` khối khóa mã hóa (`98.04%`), khớp với bài tính trong [Cau_hoi_lecture10.pdf](Cau_hoi_lecture10.pdf).
 
 ![Thống kê chi phí LKH so với Flat Group Key](screenshots/03_lkh_scaling.png)
 
+### Kịch bản 5. Kiểm tra phút mở và đóng quyền gửi
+
+Sau khi `CLIENT_7` rời, nhóm còn 7 thành viên. Demo đếm số bản tin mới trong hộp nhận của từng client trước và sau mỗi yêu cầu.
+
+| Giờ controller | 07:59 | 08:00 | 18:00 | 18:01 |
+|---|---:|---:|---:|---:|
+| Số lượt nhận mới | 0 | 7 | 7 | 0 |
+
+![Kết quả ABAC tại bốn mốc giờ](screenshots/05_abac_clock.png)
+
+### Kịch bản 6. Gia nhập lại và đọc bản tin tiếng Việt
+
+`CLIENT_7` yêu cầu vào lại mà không chỉ định slot. Controller chọn lại slot 7, sinh ba khối rekey và tăng phiên bản gốc từ 3 lên 4. Sau đó Publisher phát một thông báo tiếng Việt. Demo so sánh nội dung đã giải mã với chuỗi gốc ở từng client, kết quả khớp cả 8/8.
+
+![Tái gia nhập và kiểm tra nội dung sau giải mã](screenshots/06_rejoin_unicode.png)
+
 ### Kết quả unittest
 
-![Kết quả 9 kiểm thử bảo mật](screenshots/04_unit_tests.png)
+![Kết quả 13 kiểm thử bảo mật](screenshots/04_unit_tests.png)
 
 ## 11. Kiểm thử và xử lý ngoại lệ
 
-Bộ [9 kiểm thử tự động](test_lab10.py) đạt 100% trong `8.429s` ([log kiểm thử](results/unit_tests.txt) · [Workflow macOS](.github/workflows/macos.yml)):
+Bộ [13 kiểm thử](test_lab10.py) bao gồm kiểm tra vector AES-GCM, trạng thái cây và luồng TCP đầu cuối. [Nhật ký unittest](results/unit_tests.txt) · [Workflow Ubuntu](.github/workflows/macos.yml)
 
 | Mã | Nội dung kiểm thử | Mong đợi | Trạng thái |
 |---|---|---|---|
@@ -189,7 +214,13 @@ Bộ [9 kiểm thử tự động](test_lab10.py) đạt 100% trong `8.429s` ([l
 | TC07 | Biên chính sách ABAC | `08:00`/`18:00` ALLOW; `07:59`/`18:01`, `Subscriber`, action lạ DENY | Đạt |
 | TC08 | Bảo mật khối Rekey | Mọi khóa cũ của `CLIENT_7` đều thất bại khi giải mã mọi khối rekey | Đạt |
 | TC09 | Độ phức tạp tại `N = 1024` | `h = 10`, `11` khóa/nút, `1.023` vs `20` (giảm `98.04%`) | Đạt |
+| TC10 | Cây thưa, cây rỗng và tự chọn slot | LEAVE tạo 1 hoặc 0 khối tùy số nhánh còn người. JOIN lấp đủ 8 slot theo thứ tự | Đạt |
+| TC11 | Slot ngoài phạm vi | Giữ nguyên danh sách thành viên và phiên bản gốc | Đạt |
+| TC12 | ABAC đầu cuối và Publisher tái gia nhập | Giờ biên cho kết quả đúng ở hộp nhận. Publisher đã rời chỉ gửi được sau khi vào lại | Đạt |
+| TC13 | Một client mất khóa trong RAM | Client đó có tên trong `unconfirmed`. Bảy client còn lại xác nhận nhận bản tin | Đạt |
 
 ## 12. Kết luận
 
-Chương trình hoàn thiện bộ mô phỏng truyền thông nhóm bảo mật qua TCP socket với cây khóa nhị phân LKH (`N = 8, h = 3`), mã hóa AES-256-GCM đúng chuẩn NIST SP 800-38D và bộ chính sách ABAC mặc định `DEFAULT_DENY`. Thực nghiệm và 9 kiểm thử tự động chứng minh trọn vẹn tính bí mật về trước (*Forward Secrecy*), bí mật về sau (*Backward Secrecy*), khả năng chặn gửi trái phép theo vai trò/thời gian và hiệu quả mở rộng `O(log N)` của LKH. Chi tiết sơ đồ và phân tích được trình bày trong [Design_Report_Lab10.pdf](Design_Report_Lab10.pdf).
+Với tám client, JOIN tạo ba khối đổi khóa. Khi một client rời nhóm đầy, LEAVE tạo năm khối. Thành viên hợp lệ nhận và giải mã bằng phiên bản khóa gốc mới. ABAC chặn bản tin ngoài giờ trước khi gửi đến hộp nhận.
+
+Demo chạy một controller và tám listener TCP trên localhost, trong cùng một tiến trình Python. Bảng tới 1.024 thành viên là phép tính số khối, còn kết quả giao nhận đo trên tám client. Các khóa nằm trong RAM và demo giả định bước đăng ký ban đầu đáng tin cậy. Khi một client bỏ lỡ cập nhật, controller ghi nhận việc thiếu xác nhận. Mô hình chưa tự đồng bộ lại client đó. [Báo cáo thiết kế](Design_Report_Lab10.pdf)

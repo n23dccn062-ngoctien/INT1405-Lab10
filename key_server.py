@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import base64
+import secrets
 import threading
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from abac_engine import ABACPolicyEngine
 from aes_gcm import GCMAuthError, open_gcm, seal_gcm
 from lkh_tree import LKHKeyTree, key_fp
-from rpc_transport import ThreadingRPCServer, find_free_port, send_rpc
+from rpc_transport import ThreadingRPCServer, send_rpc
 
 
 class GroupClientNode:
@@ -26,7 +29,8 @@ class GroupClientNode:
         self.client_id = client_id
         self.role = role
         self.host = host
-        self.port = find_free_port() if port is None else port
+        self.port = 0 if port is None else port
+        self.management_key = secrets.token_bytes(32)
         self._logger = logger
 
         self._lock = threading.Lock()
@@ -58,8 +62,13 @@ class GroupClientNode:
         with self._lock:
             self._keys = dict(keys)
 
+    def request(self, address: tuple[str, int], action: str, **fields: Any) -> dict[str, Any]:
+        body = seal_gcm(self.management_key, {"action": action, **fields}, aad=f"REQUEST:{self.client_id}")
+        return send_rpc(*address, {"client_id": self.client_id, "envelope": body})
+
     def start(self) -> None:
         self._server = ThreadingRPCServer((self.host, self.port), self._handle_rpc)
+        self.port = int(self._server.server_address[1])
         self._server.start()
 
     def stop(self) -> None:
@@ -74,7 +83,8 @@ class GroupClientNode:
         if k0 is None:
             return False, "NO_ROOT_KEY"
         try:
-            body = open_gcm(k0, packet["envelope"], aad=packet["aad"])
+            aad = f"MCAST:v{packet['root_ver']}:id{packet['msg_id']}"
+            body = open_gcm(k0, packet["envelope"], aad=aad)
             return True, str(body["message"])
         except GCMAuthError as exc:
             return False, str(exc)
@@ -118,11 +128,11 @@ class GroupClientNode:
                     self.decrypted_messages.append(
                         {"msg_id": req.get("msg_id"), "message": text, "root_ver": req.get("root_ver")}
                     )
-                return {"ok": True, "decrypted": True, "message": text}
+                return {"ok": True, "decrypted": True}
             return {"ok": False, "decrypted": False, "error": text}
 
         if action == "SET_KEYS":
-            raw_keys = req.get("keys", {})
+            raw_keys = open_gcm(self.management_key, req["envelope"], aad=f"SET_KEYS:{self.client_id}")
             with self._lock:
                 self._keys = {nid: base64.b64decode(b64) for nid, b64 in raw_keys.items()}
             return {"ok": True, "key_count": len(raw_keys)}
@@ -140,15 +150,18 @@ class LKHKeyServer:
         port: int = 0,
         policy_engine: ABACPolicyEngine | None = None,
         logger: Any = None,
+        clock: Callable[[], str] | None = None,
     ) -> None:
         self.host = host
         self.port = port
+        self.clock = clock or (lambda: datetime.now().strftime("%H:%M"))
         self.tree = LKHKeyTree(capacity=capacity)
         self.abac = ABACPolicyEngine() if policy_engine is None else policy_engine
         self._logger = logger
 
         self._lock = threading.Lock()
         self._endpoints: dict[str, tuple[str, int]] = {}
+        self._management_keys: dict[str, bytes] = {}
         self._roles: dict[str, str] = {}
         self._msg_seq = 0
         self._server: ThreadingRPCServer | None = None
@@ -176,77 +189,79 @@ class LKHKeyServer:
             self._server.stop()
             self._server = None
 
-    def register_initial_member(
-        self,
-        client_id: str,
-        role: str,
-        leaf_slot: int,
-        addr: tuple[str, int],
-    ) -> None:
+    def register_client(self, client: GroupClientNode, initial_slot: int | None = None) -> None:
+        """Cấu hình danh tính, vai trò và khóa quản lý trước khi mở nhóm."""
+        cid = client.client_id
         with self._lock:
-            keys = self.tree.assign_member_initial(client_id, leaf_slot)
-            self._endpoints[client_id] = addr
-            self._roles[client_id] = role
-        send_rpc(
-            addr[0],
-            addr[1],
-            {
-                "action": "SET_KEYS",
-                "keys": {k: base64.b64encode(v).decode("ascii") for k, v in keys.items()},
-            },
-        )
+            if cid in self._roles:
+                raise ValueError(f"Client đã được đăng ký: {cid}")
+            self._endpoints[cid] = client.address
+            self._roles[cid] = client.role
+            self._management_keys[cid] = client.management_key
+            if initial_slot is not None:
+                keys = self.tree.assign_member_initial(cid, initial_slot)
+                self._send_path_keys(cid, keys)
 
-    def _push_rekey(self, event: str, rekey_blocks: list[dict[str, Any]], targets: list[str]) -> None:
+    def _send_path_keys(self, cid: str, keys: dict[str, bytes]) -> None:
+        encoded = {k: base64.b64encode(v).decode("ascii") for k, v in keys.items()}
+        envelope = seal_gcm(self._management_keys[cid], encoded, aad=f"SET_KEYS:{cid}")
+        ack = send_rpc(*self._endpoints[cid], {"action": "SET_KEYS", "envelope": envelope})
+        if ack.get("key_count") != len(keys):
+            raise RuntimeError(f"{cid} chưa xác nhận đủ khóa đường dẫn")
+
+    def _push_rekey(self, event: str, blocks: list[dict[str, Any]], targets: list[str]) -> list[str]:
+        unconfirmed = []
         for cid in targets:
-            addr = self._endpoints.get(cid)
-            if addr is None:
-                continue
             try:
-                send_rpc(
-                    addr[0],
-                    addr[1],
-                    {"action": "REKEY", "event": event, "rekey_blocks": rekey_blocks},
-                )
-            except OSError:
-                continue
+                ack = send_rpc(*self._endpoints[cid], {"action": "REKEY", "event": event, "rekey_blocks": blocks})
+                if "K_0" in ack.get("updated", []):
+                    continue
+            except (OSError, EOFError):
+                pass
+            unconfirmed.append(cid)
+        return unconfirmed
 
     def _handle_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        cid = req.get("client_id")
+        with self._lock:
+            if cid not in self._management_keys:
+                return {"ok": False, "error": "UNKNOWN_CLIENT"}
+            try:
+                body = open_gcm(self._management_keys[cid], req["envelope"], aad=f"REQUEST:{cid}")
+            except (GCMAuthError, KeyError, ValueError, TypeError):
+                return {"ok": False, "error": "INVALID_REQUEST"}
+            # Một lần đổi khóa gồm cả cập nhật cây và gửi khóa trước bản tin tiếp theo.
+            return self._dispatch(cid, body)
+
+    def _dispatch(self, client_id: str, req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
+        role = self._roles[client_id]
+        time_hhmm = self.clock()
+        if action in ("LEAVE", "MULTICAST") and not self.tree.is_member(client_id):
+            return {"ok": False, "error": "NOT_ACTIVE_MEMBER"}
+        actions = {"JOIN": "Join", "LEAVE": "Leave", "MULTICAST": "Multicast"}
+        decision = self.abac.evaluate({"client_id": client_id, "role": role}, actions.get(action, ""), time_hhmm)
+        if not decision.allowed:
+            self._log(f"[ABAC_ENGINE] DENIED ({client_id}, {action}, role={role}, time={time_hhmm}) -> {decision.reason}")
+            return {"ok": False, "error": f"ABAC_DENIED:{decision.reason}"}
+
         if action == "JOIN":
-            client_id = str(req["client_id"])
-            role = str(req.get("role", "Subscriber"))
-            time_hhmm = str(req.get("time", "10:00"))
-            leaf_slot = req.get("leaf_slot")
-            addr = (str(req["host"]), int(req["port"]))
-
-            decision = self.abac.evaluate({"client_id": client_id, "role": role}, "Join", time_hhmm)
-            if not decision.allowed:
-                self._log(f"[ABAC_ENGINE] JOIN DENIED for {client_id}: {decision.reason}")
-                return {"ok": False, "error": f"ABAC_DENIED:{decision.reason}"}
-
-            with self._lock:
-                existing_members = list(self.tree.active_members)
-                info = self.tree.join_member(client_id, leaf_slot=leaf_slot)
-                self._endpoints[client_id] = addr
-                self._roles[client_id] = role
-                new_keys = info.pop("new_member_keys")
-
+            existing_members = self.tree.active_members
+            info = self.tree.join_member(client_id, leaf_slot=req.get("leaf_slot"))
+            new_keys = info.pop("new_member_keys")
             self._log(
                 f"[{client_id}] Joining Group (slot {info['leaf_slot']})... "
                 f"LKH Rekey Sent: {info['blocks_sent']} Encrypted Blocks (h={self.tree.height})."
             )
             # Đẩy rekey cho thành viên cũ TRƯỚC, rồi cấp h+1 khóa mới cho thành viên mới
-            self._push_rekey("JOIN", info["rekey_blocks"], existing_members)
-            send_rpc(
-                addr[0],
-                addr[1],
-                {
-                    "action": "SET_KEYS",
-                    "keys": {k: base64.b64encode(v).decode("ascii") for k, v in new_keys.items()},
-                },
-            )
+            unconfirmed = self._push_rekey("JOIN", info["rekey_blocks"], existing_members)
+            try:
+                self._send_path_keys(client_id, new_keys)
+            except (OSError, EOFError, RuntimeError):
+                unconfirmed.append(client_id)
             return {
                 "ok": True,
+                "unconfirmed": unconfirmed,
                 "blocks_sent": info["blocks_sent"],
                 "updated_nodes": info["updated_nodes"],
                 "root_fp": info["root_fp"],
@@ -254,17 +269,8 @@ class LKHKeyServer:
             }
 
         if action == "LEAVE":
-            client_id = str(req["client_id"])
-            time_hhmm = str(req.get("time", "10:00"))
-            with self._lock:
-                role = self._roles.get(client_id, "Subscriber")
-            decision = self.abac.evaluate({"client_id": client_id, "role": role}, "Leave", time_hhmm)
-            if not decision.allowed:
-                return {"ok": False, "error": f"ABAC_DENIED:{decision.reason}"}
-
-            with self._lock:
-                info = self.tree.leave_member(client_id)
-                survivors = list(self.tree.active_members)
+            info = self.tree.leave_member(client_id)
+            survivors = self.tree.active_members
 
             self._log(f"[{client_id}] Leaving Group... Executing Backward Secrecy Rekey.")
             self._log(
@@ -273,9 +279,10 @@ class LKHKeyServer:
                 f"Revoked {client_id} | New K_0 fp={info['root_fp']}."
             )
             # Chỉ phát rekey cho các thành viên còn lại (tuyệt đối không gửi cho nút đã rời)
-            self._push_rekey("LEAVE", info["rekey_blocks"], survivors)
+            unconfirmed = self._push_rekey("LEAVE", info["rekey_blocks"], survivors)
             return {
                 "ok": True,
+                "unconfirmed": unconfirmed,
                 "blocks_sent": info["blocks_sent"],
                 "upper_bound_dh": info["upper_bound_dh"],
                 "updated_nodes": info["updated_nodes"],
@@ -285,33 +292,15 @@ class LKHKeyServer:
             }
 
         if action == "MULTICAST":
-            sender_id = str(req["client_id"])
-            role = str(req.get("role", self._roles.get(sender_id, "")))
-            time_hhmm = str(req.get("time", "00:00"))
             message = str(req["message"])
-
-            decision = self.abac.evaluate(
-                {"client_id": sender_id, "role": role},
-                "Multicast",
-                time_hhmm,
-            )
-            if not decision.allowed:
-                self._log(
-                    f"[ABAC_ENGINE] Policy Evaluation DENIED ({sender_id}, role={role}, "
-                    f"time={time_hhmm}) -> {decision.reason}"
-                )
-                return {"ok": False, "error": f"ABAC_DENIED:{decision.reason}"}
-
-            with self._lock:
-                self._msg_seq += 1
-                msg_id = self._msg_seq
-                root_key = self.tree.root_key
-                root_ver = self.tree.root_version
-                active = list(self.tree.active_members)
-                endpoints = dict(self._endpoints)
+            self._msg_seq += 1
+            msg_id = self._msg_seq
+            root_key = self.tree.root_key
+            root_ver = self.tree.root_version
+            active = self.tree.active_members
 
             aad = f"MCAST:v{root_ver}:id{msg_id}"
-            env = seal_gcm(root_key, {"message": message, "sender": sender_id}, aad=aad)
+            env = seal_gcm(root_key, {"message": message, "sender": client_id}, aad=aad)
             packet = {
                 "action": "MULTICAST",
                 "msg_id": msg_id,
@@ -320,7 +309,7 @@ class LKHKeyServer:
                 "envelope": env,
             }
             self._log(
-                f"[ABAC_ENGINE] Policy Evaluation PASSED ({sender_id}, role={role}, time={time_hhmm}) "
+                f"[ABAC_ENGINE] Policy Evaluation PASSED ({client_id}, role={role}, time={time_hhmm}) "
                 f"-> Multicast Dispatched."
             )
             self._log(
@@ -329,14 +318,14 @@ class LKHKeyServer:
             )
             delivered: list[str] = []
             for cid in active:
-                addr = endpoints.get(cid)
+                addr = self._endpoints.get(cid)
                 if addr is None:
                     continue
                 try:
                     resp = send_rpc(addr[0], addr[1], packet)
                     if resp.get("decrypted"):
                         delivered.append(cid)
-                except OSError:
+                except (OSError, EOFError):
                     continue
 
             return {

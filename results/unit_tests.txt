@@ -7,8 +7,12 @@ test_tc06_all_eight_clients_receive_and_rekey (test_lab10.TestLab10LKHAndABAC.te
 test_tc07_abac_policy_engine_boundaries (test_lab10.TestLab10LKHAndABAC.test_tc07_abac_policy_engine_boundaries) ... ok
 test_tc08_revoked_member_cannot_decrypt_rekey_blocks (test_lab10.TestLab10LKHAndABAC.test_tc08_revoked_member_cannot_decrypt_rekey_blocks) ... ok
 test_tc09_lkh_complexity_math_n1024 (test_lab10.TestLab10LKHAndABAC.test_tc09_lkh_complexity_math_n1024) ... ok
+test_tc10_sparse_tree_and_slot_reuse (test_lab10.TestLab10LKHAndABAC.test_tc10_sparse_tree_and_slot_reuse) ... ok
+test_tc11_invalid_slot_preserves_membership (test_lab10.TestLab10LKHAndABAC.test_tc11_invalid_slot_preserves_membership) ... ok
+test_tc12_server_policy_and_rejoin (test_lab10.TestLab10LKHAndABAC.test_tc12_server_policy_and_rejoin) ... ok
+test_tc13_member_missing_keys_reported (test_lab10.TestLab10LKHAndABAC.test_tc13_member_missing_keys_reported) ... ok
 
 ----------------------------------------------------------------------
-Ran 9 tests in 8.429s
+Ran 13 tests in 19.075s
 
 OK

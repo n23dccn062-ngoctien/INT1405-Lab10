@@ -18,7 +18,6 @@ from aes_gcm import (
 )
 from key_server import GroupClientNode, LKHKeyServer
 from lkh_tree import LKHKeyTree
-from rpc_transport import send_rpc
 
 
 class TestLab10LKHAndABAC(unittest.TestCase):
@@ -82,7 +81,7 @@ class TestLab10LKHAndABAC(unittest.TestCase):
             self.assertIn(f"K_{7 + i}", keys)
 
     def _boot_socket_cluster(self, initial_slots: tuple[int, ...] = (0, 1, 2, 4, 5, 6, 7)):
-        srv = LKHKeyServer(capacity=8, port=0, logger=None)
+        srv = LKHKeyServer(capacity=8, port=0, logger=None, clock=lambda: "10:00")
         srv.start()
         clients: dict[str, GroupClientNode] = {}
         for i in range(8):
@@ -90,27 +89,17 @@ class TestLab10LKHAndABAC(unittest.TestCase):
             node = GroupClientNode(f"CLIENT_{i}", role=role, logger=None)
             node.start()
             clients[f"CLIENT_{i}"] = node
-        for i in initial_slots:
-            cid = f"CLIENT_{i}"
-            srv.register_initial_member(cid, clients[cid].role, leaf_slot=i, addr=clients[cid].address)
+        for i in range(8):
+            srv.register_client(clients[f"CLIENT_{i}"], initial_slot=i if i in initial_slots else None)
         return srv, clients
 
     def test_tc04_forward_secrecy_on_join(self) -> None:
         srv, clients = self._boot_socket_cluster()
         try:
-            m1 = send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {"action": "MULTICAST", "client_id": "CLIENT_0", "role": "Publisher", "time": "09:00", "message": "old-secret"},
-            )
+            address = ("127.0.0.1", srv.bound_port)
+            m1 = clients["CLIENT_0"].request(address, "MULTICAST", message="old-secret")
             old_packet = m1["packet"]
-            join = send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {
-                    "action": "JOIN", "client_id": "CLIENT_3", "role": "Subscriber",
-                    "time": "09:05", "leaf_slot": 3,
-                    "host": clients["CLIENT_3"].host, "port": clients["CLIENT_3"].port,
-                },
-            )
+            join = clients["CLIENT_3"].request(address, "JOIN", leaf_slot=3)
             self.assertEqual(join["blocks_sent"], 3)  # h = log2(8)
             self.assertEqual(clients["CLIENT_3"].key_count, 4)
 
@@ -125,17 +114,12 @@ class TestLab10LKHAndABAC(unittest.TestCase):
     def test_tc05_backward_secrecy_on_leave(self) -> None:
         srv, clients = self._boot_socket_cluster(initial_slots=tuple(range(8)))
         try:
-            leave = send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {"action": "LEAVE", "client_id": "CLIENT_7", "time": "14:00"},
-            )
+            address = ("127.0.0.1", srv.bound_port)
+            leave = clients["CLIENT_7"].request(address, "LEAVE")
             self.assertEqual(leave["upper_bound_dh"], 6)  # 2 * 3
             self.assertEqual(leave["blocks_sent"], 5)     # 2*h - 1 (lá vừa rời không nhận khối)
 
-            m2 = send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {"action": "MULTICAST", "client_id": "CLIENT_0", "role": "Publisher", "time": "14:05", "message": "new-secret"},
-            )
+            m2 = clients["CLIENT_0"].request(address, "MULTICAST", message="new-secret")
             self.assertEqual(len(m2["delivered_to"]), 7)
             self.assertNotIn("CLIENT_7", m2["delivered_to"])
             ok, err = clients["CLIENT_7"].try_decrypt_multicast(m2["packet"])
@@ -149,18 +133,9 @@ class TestLab10LKHAndABAC(unittest.TestCase):
     def test_tc06_all_eight_clients_receive_and_rekey(self) -> None:
         srv, clients = self._boot_socket_cluster(initial_slots=(0, 1, 2, 4, 5, 6, 7))
         try:
-            send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {
-                    "action": "JOIN", "client_id": "CLIENT_3", "role": "Subscriber",
-                    "time": "10:00", "leaf_slot": 3,
-                    "host": clients["CLIENT_3"].host, "port": clients["CLIENT_3"].port,
-                },
-            )
-            m = send_rpc(
-                "127.0.0.1", srv.bound_port,
-                {"action": "MULTICAST", "client_id": "CLIENT_0", "role": "Publisher", "time": "10:15", "message": "hello-all-8"},
-            )
+            address = ("127.0.0.1", srv.bound_port)
+            clients["CLIENT_3"].request(address, "JOIN", leaf_slot=3)
+            m = clients["CLIENT_0"].request(address, "MULTICAST", message="hello-all-8")
             self.assertEqual(len(m["delivered_to"]), 8)
             for i in range(8):
                 self.assertEqual(clients[f"CLIENT_{i}"].decrypted_messages[-1]["message"], "hello-all-8")
@@ -206,6 +181,67 @@ class TestLab10LKHAndABAC(unittest.TestCase):
         self.assertEqual(flat, 1023)
         self.assertEqual(lkh_bound, 20)
         self.assertAlmostEqual((flat - lkh_bound) / flat * 100.0, 98.04, places=1)
+
+    def test_tc10_sparse_tree_and_slot_reuse(self) -> None:
+        tree = LKHKeyTree(8)
+        tree.assign_member_initial("A", 0)
+        tree.assign_member_initial("B", 7)
+        left = tree.leave_member("A")
+        self.assertEqual(left["blocks_sent"], 1)
+        self.assertEqual(tree.leave_member("B")["blocks_sent"], 0)
+        for slot in range(8):
+            joined = tree.join_member(f"M{slot}")
+            self.assertEqual(joined["leaf_slot"], slot)
+            self.assertEqual(joined["blocks_sent"], tree.height)
+        before = tree.root_version
+        with self.assertRaises(ValueError):
+            tree.join_member("extra")
+        self.assertEqual(tree.root_version, before)
+
+    def test_tc11_invalid_slot_preserves_membership(self) -> None:
+        tree = LKHKeyTree(8)
+        for slot in (-1, 8):
+            with self.assertRaises(ValueError):
+                tree.join_member("A", slot)
+        self.assertEqual(tree.active_members, [])
+        self.assertEqual(tree.root_version, 1)
+        self.assertEqual(tree.join_member("A")["leaf_slot"], 0)
+
+    def test_tc12_server_policy_and_rejoin(self) -> None:
+        srv, clients = self._boot_socket_cluster(initial_slots=tuple(range(8)))
+        self.addCleanup(srv.stop)
+        for node in clients.values():
+            self.addCleanup(node.stop)
+        address = ("127.0.0.1", srv.bound_port)
+        pub = clients["CLIENT_0"]
+        for hour, expected in (("07:59", False), ("08:00", True), ("18:00", True), ("18:01", False)):
+            srv.clock = lambda: hour
+            result = pub.request(address, "MULTICAST", message=hour)
+            self.assertEqual(result["ok"], expected)
+        for node in clients.values():
+            self.assertEqual([m["message"] for m in node.decrypted_messages], ["08:00", "18:00"])
+        srv.clock = lambda: "10:30"
+        self.assertTrue(pub.request(address, "LEAVE")["ok"])
+        self.assertEqual(pub.request(address, "MULTICAST", message="waiting")["error"], "NOT_ACTIVE_MEMBER")
+        self.assertTrue(pub.request(address, "JOIN")["ok"])
+        result = pub.request(address, "MULTICAST", message="đã trở lại")
+        self.assertEqual(set(result["delivered_to"]), set(clients))
+        for node in clients.values():
+            self.assertEqual(node.decrypted_messages[-1]["message"], "đã trở lại")
+
+    def test_tc13_member_missing_keys_reported(self) -> None:
+        srv, clients = self._boot_socket_cluster()
+        self.addCleanup(srv.stop)
+        for node in clients.values():
+            self.addCleanup(node.stop)
+        address = ("127.0.0.1", srv.bound_port)
+        # Mô phỏng client khởi động lại và mất tập khóa LKH trong RAM.
+        clients["CLIENT_6"].set_initial_keys({})
+        joined = clients["CLIENT_3"].request(address, "JOIN", leaf_slot=3)
+        self.assertTrue(joined["ok"])
+        self.assertEqual(joined["unconfirmed"], ["CLIENT_6"])
+        result = clients["CLIENT_0"].request(address, "MULTICAST", message="điểm danh")
+        self.assertEqual(set(result["delivered_to"]), set(clients) - {"CLIENT_6"})
 
 
 if __name__ == "__main__":
